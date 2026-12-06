@@ -177,6 +177,27 @@ def get_pr_commits(pr: int, owner: str, repo: str) -> list[dict]:
     ]
 
 
+class ForcePushHistoryUnavailable(RuntimeError):
+    """The fork's push events cannot be read because it is private or deleted.
+
+    This is the only force-push lookup failure treated as non-fatal. Rate
+    limits and any other API failure propagate as a plain RuntimeError so the
+    report is never silently missing force-push rounds.
+    """
+
+
+_INACCESSIBLE_MARKERS = (
+    "http 404", "http 403", "http 410", "not found", "resource not accessible",
+)
+
+
+def _is_inaccessible_error(message: str) -> bool:
+    low = message.lower()
+    if "rate limit" in low:
+        return False
+    return any(marker in low for marker in _INACCESSIBLE_MARKERS)
+
+
 def get_force_pushed_shas(
     pr: int,
     owner: str,
@@ -209,69 +230,72 @@ def get_force_pushed_shas(
     GitHub Events retention: ~90 days.  Adequate for measuring recent PR churn.
 
     Returns a list of {sha, short, message, replaced=True} dicts.
+
+    Raises ForcePushHistoryUnavailable when the fork is private or deleted
+    (callers warn and mark the report), and RuntimeError for rate limits and
+    any other API failure (callers exit 2, as for get_runs_for_sha).
     """
+    pr_info = _gh(f"repos/{owner}/{repo}/pulls/{pr}")
+    if not isinstance(pr_info, dict):
+        raise RuntimeError("unexpected response shape for pull request")
+
+    branch = pr_info.get("head", {}).get("ref", "")
+    head_repo = (pr_info.get("head", {}).get("repo") or {}).get("full_name", "")
+    if not branch or not head_repo:
+        raise ForcePushHistoryUnavailable(
+            "PR head repository is unavailable (fork deleted?)"
+        )
+
+    ref_full = f"refs/heads/{branch}"
+
+    # Query push events on the fork.  Each PushEvent carries:
+    #   payload.before = SHA that was on the branch before the push
+    #   payload.after  = SHA on the branch after the push
+    #   payload.ref    = full ref name (refs/heads/...)
     try:
-        pr_info = _gh(f"repos/{owner}/{repo}/pulls/{pr}")
-        if not isinstance(pr_info, dict):
-            return []
+        events = _gh(f"repos/{head_repo}/events?per_page=100")
+    except RuntimeError as exc:
+        if _is_inaccessible_error(str(exc)):
+            raise ForcePushHistoryUnavailable(str(exc)) from exc
+        raise
 
-        branch = pr_info.get("head", {}).get("ref", "")
-        head_repo = (pr_info.get("head", {}).get("repo") or {}).get("full_name", "")
-        if not branch or not head_repo:
-            return []
+    if not isinstance(events, list):
+        raise RuntimeError("unexpected response shape for push events")
 
-        ref_full = f"refs/heads/{branch}"
+    _ZERO = "0000000000000000000000000000000000000000"
+    replaced: dict[str, str] = {}  # sha -> message
 
-        # Query push events on the fork.  Each PushEvent carries:
-        #   payload.before = SHA that was on the branch before the push
-        #   payload.after  = SHA on the branch after the push
-        #   payload.ref    = full ref name (refs/heads/...)
+    for evt in events:
+        if evt.get("type") != "PushEvent":
+            continue
+        payload = evt.get("payload", {})
+        if payload.get("ref") != ref_full:
+            continue
+        before = payload.get("before", "")
+        if not before or before == _ZERO or before in current_shas:
+            continue
+        if before in replaced:
+            continue
+
+        # `before` is exactly the branch HEAD that had CI run on it before
+        # being replaced.  We only need this SHA — no parent walk needed.
+        # (CI only runs on the branch tip; parent commits in the chain don't
+        # get their own CI runs, so walking back into history just collects
+        # unrelated main-branch commits.)
         try:
-            events = _gh(f"repos/{head_repo}/events?per_page=100")
-        except RuntimeError:
-            return []  # fork inaccessible (private, deleted, etc.)
+            commit = _gh(f"repos/{owner}/{repo}/git/commits/{before}")
+            msg = (
+                commit.get("message", "").split("\n")[0]
+                if isinstance(commit, dict) else ""
+            )
+        except Exception:
+            msg = "(commit on fork — message unavailable)"
+        replaced[before] = msg
 
-        if not isinstance(events, list):
-            return []
-
-        _ZERO = "0000000000000000000000000000000000000000"
-        replaced: dict[str, str] = {}  # sha -> message
-
-        for evt in events:
-            if evt.get("type") != "PushEvent":
-                continue
-            payload = evt.get("payload", {})
-            if payload.get("ref") != ref_full:
-                continue
-            before = payload.get("before", "")
-            if not before or before == _ZERO or before in current_shas:
-                continue
-            if before in replaced:
-                continue
-
-            # `before` is exactly the branch HEAD that had CI run on it before
-            # being replaced.  We only need this SHA — no parent walk needed.
-            # (CI only runs on the branch tip; parent commits in the chain don't
-            # get their own CI runs, so walking back into history just collects
-            # unrelated main-branch commits.)
-            try:
-                commit = _gh(f"repos/{owner}/{repo}/git/commits/{before}")
-                msg = (
-                    commit.get("message", "").split("\n")[0]
-                    if isinstance(commit, dict) else ""
-                )
-            except Exception:
-                msg = "(commit on fork — message unavailable)"
-            replaced[before] = msg
-
-        return [
-            {"sha": sha, "short": sha[:9], "message": msg, "replaced": True}
-            for sha, msg in replaced.items()
-        ]
-
-    except Exception:
-        # Never crash the caller — force-push history is best-effort
-        return []
+    return [
+        {"sha": sha, "short": sha[:9], "message": msg, "replaced": True}
+        for sha, msg in replaced.items()
+    ]
 
 
 def get_runs_for_sha(sha: str, owner: str, repo: str) -> list[dict]:
@@ -574,6 +598,13 @@ def format_text(pr: int, owner: str, repo: str, metrics: dict) -> str:
         "",
     ]
 
+    if c.get("force_push_history") == "unavailable":
+        lines += [
+            "  ⚠  force_push_history: unavailable — replaced commits (force-pushes)",
+            "     could not be fetched; churn below may be undercounted.",
+            "",
+        ]
+
     if replaced_count:
         lines += [
             f"  ⚠  {replaced_count} force-push round(s) detected — CI runs on replaced",
@@ -695,7 +726,20 @@ def main() -> None:
     # Recover force-pushed commits invisible to /pulls/{pr}/commits
     current_shas = {c["sha"] for c in commits}
     print("Checking force-push history…", file=sys.stderr)
-    replaced = get_force_pushed_shas(args.pr, owner, repo, current_shas)
+    force_push_history = "available"
+    try:
+        replaced = get_force_pushed_shas(args.pr, owner, repo, current_shas)
+    except ForcePushHistoryUnavailable as exc:
+        print(
+            f"WARNING: force-push history unavailable ({exc}); replaced "
+            "commits and their CI runs are NOT included in this report.",
+            file=sys.stderr,
+        )
+        replaced = []
+        force_push_history = "unavailable"
+    except RuntimeError as exc:
+        print(f"ERROR: could not fetch force-push history: {exc}", file=sys.stderr)
+        sys.exit(2)
     if replaced:
         print(
             f"  Found {len(replaced)} replaced commit(s) from "
@@ -719,6 +763,7 @@ def main() -> None:
     session_turns = parse_session_log(args.session_log) if args.session_log else []
 
     metrics = calculate_churn(all_commits, runs_by_sha, session_turns)
+    metrics["force_push_history"] = force_push_history
 
     if args.as_json:
         print(json.dumps(metrics, indent=2, ensure_ascii=False))
