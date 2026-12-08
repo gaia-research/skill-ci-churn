@@ -90,7 +90,7 @@ Churn ratio: 66.7%  (4 of 6 commits were avoidable)
 
 CI compute burned on avoidable commits : 22m 49s
 CI compute on failed runs (all commits): 4m 16s
-Agent blocked-wait estimate (min / max): 4m 16s / 22m 49s
+CI round proxy (failed / all churn runs): 4m 16s / 22m 49s
 
 Commit breakdown
 ────────────────────────────────────────────────────────
@@ -142,28 +142,28 @@ Anything above 20% is a lever. `ci-churn` tells you which lever to pull.
 
 ## How commits are classified
 
-By subject line, deterministically, first-match-wins:
+By subject line. Force-pushed-away commits take precedence, then explicit `ci-fix:` or `review-fix:` prefixes (optional scope), planned `feat:` / `docs:` prefixes, then heuristics:
 
 | Label | What it matches | Meaning |
 |---|---|---|
 | `feature` | `feat(...)`, `add ...`, `refactor ...` | Intentional work — the reason the PR exists |
-| `review-fix` | `per review`, `address review findings`, `apply feedback` | Fixed after human code review |
-| `ci-fix` | `fix import`, `restore export`, `codeql`, `lazy-import`, `wheel smoke`, `fix ruff`, `fix mypy` … | Fixed because CI caught something a local check would have caught first |
+| `review-fix` | `review-fix:`, `per review`, `address review findings` | Fixed after human code review |
+| `ci-fix` | `ci-fix:`, `fix CI`, `restore export`, `fix CodeQL`, `ImportError`, `wheel smoke` … | Likely a CI repair; the subject alone cannot prove the cause |
 
-`feature` commits are signal. Everything else is cost.
+Subjects without a recognized signal fall back to `feature`. A product fix that mentions an import or planned CodeQL coverage does not by itself identify CI churn.
 
 ---
 
-## Using an AI agent? Measure the blocked wait.
+## Comparing CI and agent session time
 
-If you're pairing with **Claude Code**, **Codex CLI**, **Cursor**, **pi**, or any agent that writes commits, its session log records how long each turn took. Pass the log path and `ci-churn` correlates CI compute against agent wall-clock time:
+If you're pairing with **Claude Code**, **Codex CLI**, **Cursor**, **pi**, or any agent that writes commits, its session log records how long each turn took. Pass the log path and `ci-churn` reports recorded agent turn time alongside CI metrics:
 
 ```bash
 python3 ci_churn.py 1017 --session-log ~/.pi/sessions/latest.jsonl
 python3 ci_churn.py 1017 --session-log ~/.claude/projects/myrepo/session-abc123.jsonl
 ```
 
-This answers the question that actually costs money: **"of the 90 minutes this agent spent on this PR, how many were blocked waiting on avoidable CI failures?"**
+The CI round proxy sums the longest failed workflow per avoidable round and, separately, the longest workflow of any conclusion in those same rounds. Summed compute counts parallel runners separately. Neither proxy measures when an agent was actually idle, even with a session log.
 
 Session log paths:
 - **pi** — `~/.pi/sessions/<project>/<session-id>.jsonl` (run `pi session ls`)
@@ -321,10 +321,10 @@ Different jobs. `ci-churn` optimizes for the "I want a number for *this* PR, rig
 | Question | Answer |
 |---|---|
 | **What's a "churn ratio"?** | `(review-fix + ci-fix commits) / total commits`. Above 20% means your local dev loop isn't catching what CI catches. |
-| **How are commits classified?** | Subject-line regex, first-match-wins. `feat/add/refactor` → `feature`; `per review` → `review-fix`; `fix import`, `codeql`, `lazy-import`, `fix ruff/mypy`, etc. → `ci-fix`. See [the table above](#how-commits-are-classified). Deterministic — no LLM in the hot path. |
+| **How are commits classified?** | Deterministic subject rules; explicit repair prefixes take priority over heuristics. See [the table above](#how-commits-are-classified). Deterministic — no LLM in the hot path. |
 | **What if my commit messages don't match those patterns?** | Unmatched → `feature` (undercounts churn). Adopt conventional commits, or edit the label regexes at the top of `ci_churn.py`. |
 | **How do I detect flaky tests in GitHub Actions with this?** | `ci-fix` commits that follow a failed run with no code change between attempts are flake candidates. Use `--json` to feed the raw data into a dashboard or Slack bot. |
-| **What does "blocked-wait estimate" mean?** | With `--session-log`, the wall-clock time your agent sat idle while a failed CI run was in progress. The min/max bracket = failed-runs-only vs. all avoidable-commit runs. |
+| **What does the CI round proxy mean?** | Failed-only versus all workflow maxima per avoidable push round. The legacy JSON keys `agent_wait_min_s` and `agent_wait_full_s` expose these proxies for compatibility. Neither is a bound on observed agent idle time. |
 | **Which agents does `--session-log` support?** | `pi` (`~/.pi/sessions/`) and Claude Code (`~/.claude/projects/`). Any JSONL log with per-turn timestamps works. |
 | **Does it work on private repos?** | Yes — `gh` CLI must be authenticated with `repo:read` scope. `gh auth status` is the smoke test. |
 | **Does it need an API key or LLM?** | No. Pure Python stdlib + `gh`. No inference, no network calls beyond the GitHub API. |

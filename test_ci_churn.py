@@ -269,6 +269,43 @@ class ReplacedCommitChurnTests(unittest.TestCase):
         self.assertEqual(m["avoidable_wall_s"], 50)
 
 
+class PilotRegressions(unittest.TestCase):
+    def test_explicit_labels_and_planned_work(self):
+        for subject, label in [
+            ("review-fix: use the existing parser", "review-fix"),
+            ("REVIEW-FIX(parser)!: mention ci-fix and CodeQL", "review-fix"),
+            ("ci-fix: address review findings", "ci-fix"),
+            ("feat(workflows): add CodeQL coverage", "feature"),
+            ("fix(parser): fix import of customer CSV rows", "feature"),
+            ("docs: explain a wheel smoke test", "feature"),
+            ("fix: clarify the title per review", "review-fix"),
+            ("fix: repair CodeQL output", "ci-fix"),
+            ("fix: tweak a label\n\nreview feedback", "feature"),
+        ]:
+            with self.subTest(subject=subject):
+                self.assertEqual(ci_churn.classify_commit(subject), label)
+
+    def test_failed_round_proxy_uses_only_avoidable_rounds(self):
+        commits = [
+            {"sha": "a", "short": "a", "message": "ci-fix: restore matrix"},
+            {"sha": "b", "short": "b", "message": "review-fix: apply review"},
+            {"sha": "c", "short": "c", "message": "feat: add a filter"},
+        ]
+        runs = {
+            "a": [run("2026-07-01T00:00:00Z", 40, conclusion="failure"),
+                  run("2026-07-01T00:00:03Z", 30, conclusion="timed_out")],
+            "b": [run("2026-07-01T00:00:00Z", 20)],
+            "c": [run("2026-07-01T00:00:00Z", 100, conclusion="failure")],
+        }
+        m = ci_churn.calculate_churn(commits, runs, [])
+        self.assertEqual(m["failed_ci_s"], 170)
+        self.assertEqual(m["avoidable_ci_s"], 90)
+        self.assertEqual(m["avoidable_failed_wall_s"], 40)
+        self.assertEqual(m["agent_wait_min_s"], 40)
+        self.assertEqual(m["agent_wait_full_s"], 60)
+        self.assertLessEqual(m["agent_wait_min_s"], m["agent_wait_full_s"])
+
+
 class ForcePushMainTests(unittest.TestCase):
     def run_main(self, force_push, extra=()):
         out, err = StringIO(), StringIO()

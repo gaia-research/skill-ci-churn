@@ -35,13 +35,13 @@ See [README.md](./README.md) for `gaia`, `npx skills`, and manual install altern
 
 ### 1. Commit classification
 
-Every commit in the PR is classified by its subject line:
+Force-pushed-away commits take precedence, followed by explicit repair prefixes and planned-work prefixes, then subject heuristics:
 
 | Label | Pattern examples | Meaning |
 |---|---|---|
 | `feature` | `feat(...)`, `add ...`, `refactor ...` | Intentional work |
-| `review-fix` | `per review`, `address review findings` | Fixed after code review |
-| `ci-fix` | `fix import`, `restore export`, `codeql`, `lazy-import`, `wheel smoke` | Fixed because CI caught something locally-detectable |
+| `review-fix` | `review-fix:`, `per review`, `address review findings` | Fixed after code review |
+| `ci-fix` | `ci-fix:`, `fix CI`, `restore export`, `fix CodeQL`, `ImportError`, `wheel smoke` | Likely a CI repair, not confirmed from the subject alone |
 
 `feature` commits are the signal. `ci-fix` and `review-fix` are churn.
 
@@ -57,9 +57,11 @@ run triggered by that push. Duration is computed as
 |---|---|
 | **Churn ratio** | `avoidable_commits / total_commits` |
 | **CI compute burned** | Sum of all run durations on avoidable commits |
-| **Agent blocked-wait (min)** | Sum of *failed* run durations — the minimum time the agent was blocked waiting for bad results |
-| **Agent blocked-wait (max)** | Same as CI compute burned — the agent also waited during the fix runs |
+| **Failed CI round proxy** | Sum of the longest failed duration per avoidable round |
+| **Full CI round proxy** | Sum of the longest workflow duration per avoidable round |
 | **Session time** | Parsed from `--session-log` if provided (pi/claude-code JSONL) |
+
+The round proxies use the same avoidable rounds, account for parallel workflows by taking the maximum per round, and do not measure observed agent idle time.
 
 ### 4. Root cause hints
 
@@ -94,7 +96,7 @@ Churn ratio: 80.0%  (4 of 5 commits were avoidable)
 
 CI compute burned on avoidable commits : 22m 49s
 CI compute on failed runs (all commits): 4m 16s
-Agent blocked-wait estimate (min / max): 4m 16s / 22m 49s
+CI round proxy (failed / all churn runs): 4m 16s / 22m 49s
 
 Commit breakdown
 ────────────────────────────────────────────────────────
