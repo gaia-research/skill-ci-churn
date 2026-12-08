@@ -49,17 +49,18 @@ _ROUND_CLUSTER_WINDOW_S = 30
 # Commit classification
 # ---------------------------------------------------------------------------
 
-# Ordered — first match wins.  Patterns are matched case-insensitively against
-# the full commit message (subject + body if available).
+# Explicit scoped prefixes win; heuristic patterns apply to the subject only.
+_CHURN_PREFIX = re.compile(r"^(ci-fix|review-fix)(?:\([^()]+\))?!?:")
+_PLANNED_PREFIX = re.compile(r"^(?:feat|docs)(?:\([^()]+\))?!?:")
+_FAILED_CONCLUSIONS = ("failure", "timed_out", "error")
 _CI_FIX_PATTERNS = [
     r"\bci[\s_-]fix\b",
     r"\bfix[\s(]ci\b",
-    r"fix.*\bimport\b",
     r"fix.*\bsmoke.?test\b",
     r"\blazy.?import\b",
     r"\brestore.*export\b",
     r"\bopen_pr\b.*\bexport\b",
-    r"\bcodeql\b",
+    r"\b(?:fix|repair|resolve)\b.*\bcodeql\b",
     r"\burlparse\b",
     r"\bsubstring.*sanitiz",
     r"\bImportError\b",
@@ -92,7 +93,13 @@ def classify_commit(message: str, replaced: bool = False) -> str:
     """
     if replaced:
         return "replaced"
-    msg = message.lower()
+    msg = message.partition("\n")[0].strip().lower()
+    if explicit := _CHURN_PREFIX.match(msg):
+        return explicit[1]
+    # A planned feature or documentation change can mention a CI tool without
+    # being a repair. Free-form subjects still use the heuristics below.
+    if _PLANNED_PREFIX.match(msg):
+        return "feature"
     for pat in _CI_FIX_PATTERNS:
         if re.search(pat, msg):
             return "ci-fix"
@@ -335,8 +342,8 @@ def cluster_runs_by_round(
     """Group workflow runs triggered by the same push into parallel rounds.
 
     Runs within window_s seconds of each other share a round.
-    max(duration_s) per round = true wall-clock for that round.
-    sum(max per round) = true wall-clock for the commit.
+    Max duration approximates the length of a parallel round.
+    Summing round maxima is a proxy, not observed elapsed or idle time.
     """
     if not runs:
         return []
@@ -434,7 +441,7 @@ def calculate_churn(
         # Total CI compute this commit consumed (all workflows, pass or fail)
         total_s = sum(r["duration_s"] for r in runs)
         # Count how many workflows failed for this commit
-        failures = [r for r in runs if r["conclusion"] in ("failure", "timed_out", "error")]
+        failures = [r for r in runs if r["conclusion"] in _FAILED_CONCLUSIONS]
         classified.append({
             **c,
             "label": label,
@@ -458,17 +465,19 @@ def calculate_churn(
     # CI compute burned on avoidable commits
     avoidable_ci_s = sum(c["total_ci_s"] for c in avoidable_commits)
     avoidable_wall_s = sum(c["wall_ci_s"] for c in avoidable_commits)
-    # CI compute that failed (the "we had to wait for this to fail" cost)
+    # Failed compute includes all commits, including non-churn work.
     failed_ci_s = sum(c["failure_s"] for c in classified)
     # Churn ratio — uses ALL commits (current + replaced) as denominator
     churn_ratio = len(avoidable_commits) / total_commits if total_commits else 0
 
-    # Agent time estimate: each avoidable commit required at least one
-    # wait-for-CI-to-fail cycle before the fix was written.
-    # Minimum estimate = sum of all *failed* run durations (blocked wait time).
-    # Full estimate = avoidable wall-clock CI time (true agent blocked-wait).
-    agent_wait_min_s = failed_ci_s
-    agent_wait_full_s = avoidable_wall_s
+    # Use identical rounds and the same churn-only scope for both proxies.
+    # Failed workflows are a subset, so their round maxima cannot exceed
+    # the all-workflow maxima. Neither proxy measures agent idle time.
+    failed_round_proxy_s = sum(
+        max((r["duration_s"] for r in rnd
+             if r["conclusion"] in _FAILED_CONCLUSIONS), default=0)
+        for c in avoidable_commits for rnd in c["rounds"]
+    )
 
     # Session log: total agent milliseconds in the session
     session_total_ms = sum(t["duration_ms"] for t in session_turns)
@@ -488,8 +497,10 @@ def calculate_churn(
         "avoidable_ci_s": avoidable_ci_s,
         "avoidable_wall_s": avoidable_wall_s,
         "failed_ci_s": failed_ci_s,
-        "agent_wait_min_s": agent_wait_min_s,
-        "agent_wait_full_s": agent_wait_full_s,
+        "avoidable_failed_wall_s": failed_round_proxy_s,
+        # Compatibility keys: these are proxies, not bounds on actual wait.
+        "agent_wait_min_s": failed_round_proxy_s,
+        "agent_wait_full_s": avoidable_wall_s,
         "session_total_ms": session_total_ms,
         "commits": classified,
         "hints": hints,
@@ -570,7 +581,7 @@ def format_concurrency_plot(commit_entry: dict, max_bar_width: int = 50) -> str:
             bar = ("█" * bar_len).ljust(max_bar_width)
             name = r.get("name", "unknown")[:24].ljust(24)
             dur = f"{r['duration_s']:>4}s"
-            fail = " ❌" if r["conclusion"] in ("failure", "timed_out", "error") else ""
+            fail = " ❌" if r["conclusion"] in _FAILED_CONCLUSIONS else ""
             plot_lines.append(f"  {bar}  {name}  {dur}{fail}")
 
     return "\n".join(plot_lines)
@@ -619,7 +630,7 @@ def format_text(pr: int, owner: str, repo: str, metrics: dict) -> str:
         ]
     else:
         lines += [
-            f"Agent blocked-wait (wall-clock)        : {_fmt_duration(c.get('avoidable_wall_s', c['avoidable_ci_s']))}",
+            f"CI round proxy (failed / all churn runs): {_fmt_duration(c['avoidable_failed_wall_s'])} / {_fmt_duration(c['avoidable_wall_s'])}",
             f"CI compute (all runners, summed)       : {_fmt_duration(c['avoidable_ci_s'])}",
             f"CI compute on failed runs (all commits): {_fmt_duration(c['failed_ci_s'])}",
         ]
